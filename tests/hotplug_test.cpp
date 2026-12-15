@@ -128,7 +128,7 @@ static void check_xinput()
 
 int main()
 {
-    logger->set_level(spd::level::off);
+    dill_logger().set_level(spd::level::off);
     check_xinput_names();
     check_xinput();
     GUID key{0x12345678, 2, 3, {4, 5, 6, 7, 8, 9, 10, 11}};

@@ -75,7 +75,8 @@
 #  pragma GCC diagnostic ignored "-Wgnu-string-literal-operator-template"
 # endif
 
-#ifdef _SECURE_SCL
+// MSVC v145 removed stdext::checked_array_iterator, even in checked builds.
+#if defined(_SECURE_SCL) && (!defined(_MSVC_STL_VERSION) || _MSVC_STL_VERSION < 145)
 # define FMT_SECURE_SCL _SECURE_SCL
 #else
 # define FMT_SECURE_SCL 0
