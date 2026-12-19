@@ -126,11 +126,73 @@ static void check_xinput()
     release_all_devices();
 }
 
+static void check_axis_ema()
+{
+    const auto guid = xinput_guid(0);
+    set_input_event_callback(on_input);
+    require(set_axis_ema_enabled(TRUE));
+    require(set_axis_ema_parameters(.5, 0, 0, 25, 1, 0, 0, 0));
+    require(!set_axis_ema_parameters(0, 0, 0, 25, 1, 0, 0, 0));
+    DIDEVICEOBJECTDATA data{};
+    data.dwOfs = DIJOFS_X;
+    data.dwData = 100;
+    emit_joystick_input_event(data, guid);
+    data.dwData = 200;
+    emit_joystick_input_event(data, guid);
+    require(g_pending_inputs.size() == 2 && g_pending_inputs[0].value == 100);
+    require(g_pending_inputs.back().value == 150 && g_pending_inputs.back().ema_stage == 1);
+    require(get_axis(guid, 1) == 200);
+    const auto last = g_data_store.state[guid].ema[1].last_input_ms;
+    settle_axes(last + 24);
+    require(g_pending_inputs.size() == 2);
+    settle_axes(last + 25);
+    settle_axes(last + 50);
+    require(g_pending_inputs.size() == 3 && g_pending_inputs.back().value == 200 && g_pending_inputs.back().ema_stage == 2);
+    require(set_axis_ema_parameters(.25, .01, 10, 25, 1, .015, 1, .001));
+    for (int i = 201; i < 301; ++i)
+    {
+        data.dwData = i;
+        emit_joystick_input_event(data, guid);
+    }
+    require(g_pending_inputs.size() == 3 && get_axis(guid, 1) == 300);
+    data.dwData = 2000;
+    emit_joystick_input_event(data, guid);
+    require(g_pending_inputs.size() == 4 && g_pending_inputs.back().value == 2000);
+    data.dwOfs = DIJOFS_Y;
+    emit_joystick_input_event(data, guid);
+    emit_joystick_input_event(data, xinput_guid(1));
+    require(g_pending_inputs.size() == 6);
+    data.dwOfs = DIJOFS_BUTTON0;
+    data.dwData = 128;
+    emit_joystick_input_event(data, guid);
+    require(g_pending_inputs.back().ema_stage == 0 && g_pending_inputs.back().value == 1);
+    reset_axis_ema();
+    auto& summary = g_data_store.cache[guid];
+    summary.axis_count = 1;
+    summary.axis_map[0] = {1, 1};
+    XINPUT_GAMEPAD pad{};
+    pad.sThumbLX = 500;
+    update_device_state(xinput_joystick_state(pad), guid);
+    pad.sThumbLX = 501;
+    update_device_state(xinput_joystick_state(pad), guid);
+    require(g_pending_inputs.back().value == 500 && get_axis(guid, 1) == 501);
+    require(set_axis_ema_enabled(FALSE));
+    settle_axes(ema_now());
+    require(g_pending_inputs.back().value == 501 && g_pending_inputs.back().ema_stage == 2);
+    pad.sThumbLX = 502;
+    update_device_state(xinput_joystick_state(pad), guid);
+    require(g_pending_inputs.back().value == 502 && !g_pending_inputs.back().ema_stage);
+    g_pending_inputs.clear();
+    set_input_event_callback(nullptr);
+    release_all_devices();
+}
+
 int main()
 {
     dill_logger().set_level(spd::level::off);
     check_xinput_names();
     check_xinput();
+    check_axis_ema();
     GUID key{0x12345678, 2, 3, {4, 5, 6, 7, 8, 9, 10, 11}};
     g_initialization_done = true;
     auto replace_store = [&] {

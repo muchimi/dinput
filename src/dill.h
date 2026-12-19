@@ -1,3 +1,23 @@
+// Copyright (C) 2026 EMCS (Gremlin Ex (GEX) contributions)
+//
+// Written for Gremlin Ex by Muchimi
+// Some portions are derived from the original 2019 Joystick Gremlin by Lionel Ott and other contributors.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+
+
 #pragma once
 
 #define WIN32_LEAN_AND_MEAN
@@ -8,6 +28,8 @@
 #include <dinput.h>
 
 #include <mutex>
+#include <array>
+#include <cstddef>
 #include <vector>
 #include <cstdint>
 #include <string>
@@ -70,8 +92,11 @@ struct JoystickInputData
     JoystickInputType                   input_type;
     // In case of an axis this is the axis_index and not the linear_index
     UINT8                               input_index;
+    // Former ABI 2 padding. 0 = raw, 1 = EMA, 2 = exact settled position.
+    UINT8                               ema_stage;
     LONG                                value;
 };
+static_assert(sizeof(JoystickInputData) == 24 && offsetof(JoystickInputData, value) == 20, "DILL input ABI");
 
 /**
  * \brief Stores axis information.
@@ -107,13 +132,22 @@ struct DeviceSummary
 };
 
 /**
- * \brief Represents the current state of a device.
+ * \brief Filter history belongs to one physical axis and expires on disconnect.
  */
+struct AxisEmaState
+{
+    bool initialized = false;
+    bool pending = false;
+    double smoothed = 0, last_sent = 0, last_input_ms = 0, last_process_ms = 0, last_output_ms = 0;
+    LONG raw = 0, output = 0;
+};
+
 struct DeviceState
 {
     DeviceState();
 
     std::vector<LONG>                   axis;
+    std::array<AxisEmaState, 9>         ema{};
     std::vector<bool>                   button;
     std::vector<LONG>                   hat;
 };
@@ -326,6 +360,13 @@ extern "C"
      */
     __declspec(dllexport)
     void set_input_event_callback(JoystickInputEventCallback cb);
+
+    // Optional API 2 extension. Disabled until requested by the client.
+    __declspec(dllexport) BOOL set_axis_ema_enabled(BOOL enabled);
+    __declspec(dllexport) BOOL set_axis_ema_parameters(double alpha, double threshold,
+        double interval_ms, double settle_ms, double tolerance, double jump_ratio,
+        double output_delay_ms, double output_delta);
+    __declspec(dllexport) void reset_axis_ema();
 
     /**
      * \brief Sets the callback for device change events.

@@ -16,6 +16,14 @@ offers multiple names, the first name gets a **+** and additional names follow
 on separate lines for use in tooltips. The GUID is derived from the Windows
 slot, so profile bindings follow the slot if Windows
 reassigns controllers.
+
+## Optional axis EMA (1.7.0.0, API 2)
+
+Call `set_axis_ema_enabled(TRUE)` to filter buffered and polled DirectInput and XInput axis callbacks. Raw callbacks remain the default for clients that do not opt in. Buttons, hats and `get_axis` reads are unchanged. Each device and axis has independent state. Disconnecting a device removes its state.
+
+`set_axis_ema_parameters(alpha, threshold, interval_ms, settle_ms, tolerance, jump_ratio, output_delay_ms, output_delta)` updates all axes while polling. Defaults are `(0.25, 0.01, 10, 25, 1, 0.015, 1, 0.001)`. Alpha is in (0, 1]. Thresholds up to 1 are fractions of the 65535-unit range, larger values use raw units. A jump of the specified range fraction bypasses smoothing and throttling. Zero disables jump detection. The output delay and delta apply to ordinary callbacks, with delta measured on the normalized −1 to +1 scale. After quiet input the filter delivers the exact last position, using tolerance in raw units. Times are in milliseconds. Invalid arguments return FALSE without changing settings.
+
+`reset_axis_ema()` clears history without changing parameters. The next changed sample passes immediately. In `JoystickInputData`, byte 18 uses former padding for `ema_stage` (0 raw, 1 filtered, 2 settled). Clients must check for the optional exports before reading this byte in older DLLs.
 Rebind profiles that used a gamepad's previous DirectInput GUID. The two triggers
 are independent axes (Z for left and Rz for right). Sticks use X/Y and Rx/Ry, and
 the directional pad reports as a POV hat.

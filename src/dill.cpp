@@ -1,5 +1,27 @@
+
+// Copyright (C) 2026 EMCS (Gremlin Ex (GEX) contributions)
+//
+// Written for Gremlin Ex by Muchimi
+// Some portions are derived from the original 2019 Joystick Gremlin by Lionel Ott and other contributors.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+
+
 // input listener for dinput for GEX
 // m77T128 moved dill_debug.txt to the user profile folder to avoid permission issues with Program Files
+// 1.7.0 Added EMA filtering for axis inputs, with configurable parameters and enable/disable control
 
 #include "dill.h"
 #include <Xinput.h>
@@ -13,6 +35,8 @@
 #include <cwctype>
 
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <iostream>
 #include <memory>
 #include <string.h>
@@ -315,6 +339,113 @@ LRESULT CALLBACK window_proc(HWND window_hdl, UINT msg_type, WPARAM w_param, LPA
     return DefWindowProc(window_hdl, msg_type, w_param, l_param);
 }
 
+namespace {
+struct EmaParameters
+{
+    double alpha = .25, threshold = .01 * 65535, interval = 10, settle = 25;
+    double tolerance = 1, jump = .015 * 65535, output_delay = 1, output_delta = .001 * 32767;
+};
+EmaParameters ema_params;
+bool ema_enabled = false;
+bool ema_draining = false;
+
+double ema_now()
+{
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Called under g_data_mutex. Only the copy destined for the callback is smoothed.
+void queue_axis(JoystickInputData event, DeviceState& device, double now)
+{
+    if (!ema_enabled)
+    {
+        g_pending_inputs.push_back(event);
+        return;
+    }
+    auto& s = device.ema[event.input_index];
+    const auto& p = ema_params;
+    const double value = event.value;
+    const bool first = !s.initialized;
+    const bool jump = p.jump > 0 && (std::abs(value - s.raw) >= p.jump || std::abs(value - s.last_sent) >= p.jump);
+    s.initialized = true;
+    s.last_input_ms = now;
+    s.raw = event.value;
+    s.pending = s.raw != s.output;
+    s.smoothed = first || jump ? value : p.alpha * value + (1 - p.alpha) * s.smoothed;
+    if (!first && !jump && (std::abs(s.smoothed - s.last_sent) <= p.threshold ||
+        now - s.last_process_ms < p.interval)) return;
+    s.last_sent = s.smoothed;
+    s.last_process_ms = now;
+    event.value = static_cast<LONG>(std::lround(s.smoothed));
+    if (!first && !jump && (std::abs(double(event.value) - s.output) <= p.output_delta ||
+        now - s.last_output_ms < p.output_delay)) return;
+    s.output = event.value;
+    s.last_output_ms = now;
+    s.pending = s.raw != s.output;
+    event.ema_stage = 1;
+    g_pending_inputs.push_back(event);
+}
+
+void settle_axes(double now)
+{
+    for (auto& entry : g_data_store.state)
+    {
+        auto& device = entry.second;
+        for (UINT8 i = 1; i <= 8; ++i)
+        {
+            auto& s = device.ema[i];
+            if (!s.pending || (!ema_draining && now - s.last_input_ms < ema_params.settle)) continue;
+            const LONG raw = device.axis[i];
+            JoystickInputData event{entry.first, JoystickInputType::Axis, i, 2, raw};
+            if (std::abs(double(raw) - s.raw) > ema_params.tolerance)
+            {
+                queue_axis(event, device, now);
+                continue;
+            }
+            s.pending = false;
+            if (raw == s.output) continue;
+            s.smoothed = s.last_sent = s.raw = s.output = raw;
+            s.last_input_ms = s.last_process_ms = s.last_output_ms = now;
+            g_pending_inputs.push_back(event);
+        }
+    }
+}
+}
+
+void reset_axis_ema()
+{
+    std::lock_guard<std::recursive_mutex> guard(g_data_mutex);
+    ema_draining = false;
+    for (auto& entry : g_data_store.state) entry.second.ema = {};
+}
+
+BOOL set_axis_ema_enabled(BOOL enabled)
+{
+    std::lock_guard<std::recursive_mutex> guard(g_data_mutex);
+    // Finish any suppressed movement on the polling thread before returning
+    // to raw callbacks. Never invoke a client from the configuration thread.
+    if (ema_enabled && !enabled) ema_draining = true;
+    if (!ema_enabled && enabled && !ema_draining) reset_axis_ema();
+    if (enabled) ema_draining = false;
+    ema_enabled = enabled != FALSE;
+    api_success();
+    return TRUE;
+}
+
+BOOL set_axis_ema_parameters(double alpha, double threshold, double interval_ms,
+    double settle_ms, double tolerance, double jump_ratio, double output_delay_ms, double output_delta)
+{
+    for (double v : {alpha, threshold, interval_ms, settle_ms, tolerance, jump_ratio, output_delay_ms, output_delta})
+        if (!std::isfinite(v) || v < 0) return api_error(E_INVALIDARG, "set_axis_ema_parameters");
+    if (alpha == 0 || alpha > 1 || jump_ratio > 1 || output_delta > 1)
+        return api_error(E_INVALIDARG, "set_axis_ema_parameters");
+    std::lock_guard<std::recursive_mutex> guard(g_data_mutex);
+    ema_params = {alpha, threshold <= 1 ? threshold * 65535 : threshold, interval_ms,
+        settle_ms, tolerance, jump_ratio * 65535, output_delay_ms, output_delta * 32767};
+    api_success();
+    return TRUE;
+}
+
 void emit_joystick_input_event(DIDEVICEOBJECTDATA const& data, GUID const& guid)
 {
     JoystickInputData evt{};
@@ -345,7 +476,10 @@ void emit_joystick_input_event(DIDEVICEOBJECTDATA const& data, GUID const& guid)
         evt.input_type = JoystickInputType::Axis;
         evt.input_index = axis_id_lookup[data.dwOfs];
         evt.value = data.dwData;
-        g_data_store.state[guid].axis[evt.input_index] = evt.value;
+        auto& device = g_data_store.state[guid];
+        device.axis[evt.input_index] = evt.value;
+        if (g_event_callback) queue_axis(evt, device, ema_now());
+        return;
     }
     else if(data.dwOfs < offsetof(DIJOYSTATE2, rgbButtons))
     {
@@ -459,7 +593,7 @@ static void update_device_state(const DIJOYSTATE2& state, const GUID& guid)
 
             if(g_event_callback != nullptr)
             {
-                g_pending_inputs.push_back(evt);
+                queue_axis(evt, g_data_store.state[guid], ema_now());
             }
         }
     }
@@ -767,6 +901,11 @@ static void poll_devices_once()
         std::lock_guard<std::recursive_mutex> guard(g_data_mutex);
         if(g_initialization_done)
         {
+            if (ema_draining)
+            {
+                if (g_event_callback) settle_axes(ema_now());
+                reset_axis_ema();
+            }
             poll_xinput_devices(true);
             for(const auto& entry : g_data_store.device_map)
             {
@@ -776,6 +915,7 @@ static void poll_devices_once()
                 else
                     poll_device(entry.second, entry.first);
             }
+            if (ema_enabled && g_event_callback) settle_axes(ema_now());
         }
     }
     dispatch_device_events();
@@ -1140,6 +1280,9 @@ static void release_all_devices()
         if (item.second) { item.second->Unacquire(); item.second->Release(); }
     if (!g_data_store.active_guids.empty()) ++g_inventory_generation;
     g_data_store = DeviceDataStore{};
+    ema_enabled = false;
+    ema_draining = false;
+    ema_params = {};
     g_device_errors.clear();
     g_device_capabilities.clear();
     g_poll_failures.clear();
@@ -1177,7 +1320,7 @@ BOOL init()
     if (g_running && WaitForSingleObject(g_stop_event, 0) == WAIT_TIMEOUT)
     { api_success(); return TRUE; }
     if (g_message_thread || g_joystick_thread) stop_and_join_threads();
-    dill_logger().info("Initializing DILL v1.6.3.0 (managed lifecycle, API 2)");
+    dill_logger().info("Initializing DILL v1.7.0.0 (managed lifecycle, API 2)");
     g_stop_event = CreateEvent(nullptr, TRUE, FALSE, nullptr);
     g_ready_event = CreateEvent(nullptr, TRUE, FALSE, nullptr);
     g_startup_error = S_OK;
@@ -1279,6 +1422,8 @@ LONG get_device_error(GUID guid)
 void set_input_event_callback(JoystickInputEventCallback cb)
 {
     dill_logger().info("Setting event callback");
+    std::lock_guard<std::recursive_mutex> guard(g_data_mutex);
+    if (cb != g_event_callback.load()) reset_axis_ema();
     g_event_callback = cb;
 }
 
