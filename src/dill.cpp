@@ -30,6 +30,7 @@
 #include <initguid.h>
 #include <devpkey.h>
 #include <cwchar>
+#include <cstring>
 #include <cctype>
 #include <iterator>
 #include <cwctype>
@@ -50,6 +51,7 @@
 
 #define SPDLOG_WCHAR_FILENAMES
 #include "spdlog/spdlog.h"
+#include "spdlog/async_logger.h"
 #include "spdlog/sinks/basic_file_sink.h"
 #include "spdlog/sinks/null_sink.h"
 
@@ -61,9 +63,40 @@
 
 namespace spd = spdlog;
 
-// Open the file only when logging starts, outside the Windows loader.
-static spd::logger& dill_logger()
+static thread_local bool g_native_worker = false;
+
+// Run the host callback on a dedicated spdlog worker. Producers may hold the
+// DirectInput store lock, so neither Python nor a full log queue may block them.
+class DiagnosticSink final : public spd::sinks::base_sink<std::mutex>
 {
+public:
+    explicit DiagnosticSink(DiagnosticCallback callback) : callback_(callback) {}
+
+    void detach()
+    {
+        // An unrelated client read could still be finishing a diagnostic.
+        std::lock_guard<std::mutex> guard(mutex_);
+        callback_ = nullptr;
+    }
+
+private:
+    DiagnosticCallback callback_;
+    void sink_it_(const spd::details::log_msg& message) override
+    {
+        g_native_worker = true;
+        if (callback_) callback_(static_cast<DWORD>(message.level), message.payload.data(), message.payload.size());
+    }
+    void flush_() override {}
+};
+
+static std::shared_ptr<spd::details::thread_pool> g_log_pool;
+static std::shared_ptr<spd::logger> g_host_logger;
+static std::shared_ptr<DiagnosticSink> g_log_sink;
+
+static std::shared_ptr<spd::logger> dill_logger()
+{
+    if (auto host = std::atomic_load(&g_host_logger)) return host;
+    // Standalone callers retain the file logger. GEX never needs to open it.
     static const auto logger = []() -> std::shared_ptr<spd::logger> {
         wchar_t* profile_path = nullptr;
         if (_wdupenv_s(&profile_path, nullptr, L"USERPROFILE") == 0)
@@ -88,7 +121,7 @@ static spd::logger& dill_logger()
         }
         return std::make_shared<spd::logger>("dill", std::make_shared<spd::sinks::null_sink_mt>());
     }();
-    return *logger;
+    return logger;
 }
 
 // DirectInput system handle
@@ -124,7 +157,6 @@ static std::atomic<HWND> g_message_window{nullptr};
 static HDEVNOTIFY g_device_notification = nullptr;
 static std::atomic<bool> g_running{false};
 static std::atomic<HRESULT> g_startup_error{S_OK};
-static thread_local bool g_native_worker = false;
 static thread_local HRESULT g_last_error = S_OK;
 static thread_local std::string g_last_error_text;
 static thread_local HRESULT g_enumeration_callback_error = S_OK;
@@ -184,12 +216,128 @@ static void api_success()
 
 
 
+// Guarded by g_data_mutex. Keep draining both backends so unmute never
+// replays buffered input. Only the public reads and callbacks are filtered.
+struct MuteMask
+{
+    bool device = false;
+    std::array<bool, 9> axes{};
+    std::array<bool, 129> buttons{};
+    std::array<bool, 5> hats{};
+};
+static std::unordered_map<GUID, MuteMask> g_mutes;
+static std::unordered_map<GUID, DWORD> g_default_mutes;
+static std::unordered_map<GUID, DWORD> g_slot_hardware;
+
+DWORD get_default_mute(GUID guid)
+{
+    std::lock_guard<std::recursive_mutex> guard(g_data_mutex);
+    auto it = g_default_mutes.find(guid);
+    return it == g_default_mutes.end() ? 0 : it->second;
+}
+
+static bool muted(const GUID& guid, JoystickInputType type, DWORD index)
+{
+    if (g_mutes.empty() && g_default_mutes.empty()) return false;
+    auto it = g_mutes.find(guid);
+    if (it == g_mutes.end()) return g_default_mutes.count(guid) != 0;
+    const auto& mask = it->second;
+    if (mask.device) return true;
+    switch (type)
+    {
+        case JoystickInputType::Axis: return index < mask.axes.size() && mask.axes[index];
+        case JoystickInputType::Button: return index < mask.buttons.size() && mask.buttons[index];
+        case JoystickInputType::Hat: return index < mask.hats.size() && mask.hats[index];
+        default: return false;
+    }
+}
+
+BOOL is_input_muted(GUID guid, DWORD type, DWORD index)
+{
+    std::lock_guard<std::recursive_mutex> guard(g_data_mutex);
+    return muted(guid, static_cast<JoystickInputType>(type), index);
+}
+
+static bool muted(const JoystickInputData& event)
+{
+    return muted(event.device_guid, event.input_type, event.input_index);
+}
+
+BOOL set_input_mutes(const InputMute* rules, size_t count)
+{
+    if (!rules && count) return api_error(E_INVALIDARG, "set_input_mutes");
+    std::unordered_map<GUID, MuteMask> next;
+    for (size_t i = 0; i < count; ++i)
+    {
+        const auto& rule = rules[i];
+        auto& mask = next[rule.device_guid];
+        const auto id = rule.index;
+        if (rule.type == 0 && id <= 1) mask.device = id == 0;
+        else if (rule.type == 1 && id && id < mask.axes.size()) mask.axes[id] = true;
+        else if (rule.type == 2 && id && id < mask.buttons.size()) mask.buttons[id] = true;
+        else if (rule.type == 3 && id && id < mask.hats.size()) mask.hats[id] = true;
+        else return api_error(E_INVALIDARG, "set_input_mutes");
+    }
+    std::lock_guard<std::recursive_mutex> guard(g_data_mutex);
+    g_mutes.swap(next);
+    for (auto& entry : g_data_store.state)
+        for (DWORD axis = 1; axis <= 8; ++axis)
+            if (muted(entry.first, JoystickInputType::Axis, axis))
+                entry.second.ema[axis] = {};
+    api_success();
+    return TRUE;
+}
+
+// Count actual callbacks, never idle polls. Report sustained activity without
+// writing one log line per event or holding the device lock during file I/O.
+static bool track_callback(DeviceState::CallbackRate& rate, JoystickInputType type,
+                           ULONGLONG now, DeviceState::CallbackRate& report)
+{
+    if (now < rate.next_log) return false;
+    if (!rate.start) rate.start = now;
+    const auto elapsed = now - rate.start;
+    bool log = false;
+    if (elapsed >= 5000)
+    {
+        if ((rate.axes + rate.buttons + rate.hats) * 1000ULL >= 100 * elapsed)
+        {
+            report = rate;
+            log = true;
+        }
+        rate = {};
+        if (log) { rate.next_log = now + 60000; return true; }
+        rate.start = now;
+    }
+    if (type == JoystickInputType::Axis) ++rate.axes;
+    else if (type == JoystickInputType::Button) ++rate.buttons;
+    else ++rate.hats;
+    return false;
+}
+
 static void dispatch_input_events()
 {
+    if (g_pending_inputs.empty()) return;
+    const auto now = GetTickCount64();
     auto events = std::move(g_pending_inputs);
     g_pending_inputs.clear();
     for (const auto& event : events)
     {
+        DeviceState::CallbackRate report{};
+        std::string name;
+        // A device-change callback may have replaced the rules after polling.
+        {
+            std::lock_guard<std::recursive_mutex> guard(g_data_mutex);
+            auto device = g_data_store.state.find(event.device_guid);
+            if (device == g_data_store.state.end() || muted(event)) continue;
+            if (track_callback(device->second.rate, event.input_type, now, report))
+                name = g_data_store.cache.at(event.device_guid).name;
+        }
+        if (report.start)
+        {
+            dill_logger()->warn("{} {}: high input callback rate over {} ms: axes={} buttons={} hats={}",
+                name, guid_to_string(event.device_guid), now - report.start, report.axes, report.buttons, report.hats);
+            dill_logger()->flush();
+        }
         auto callback = g_event_callback.load();
         if (callback) callback(event);
     }
@@ -302,7 +450,7 @@ BOOL on_device_change(LPARAM l_param, WPARAM w_param)
         ++g_test_notifications;
 #endif
         if (window && !SetTimer(window, kHotplugTimer, kHotplugDelayMs, nullptr))
-            dill_logger().error("Hotplug timer creation failed: {}", GetLastError());
+            dill_logger()->error("Hotplug timer creation failed: {}", GetLastError());
     }
     return TRUE;
 }
@@ -327,8 +475,8 @@ LRESULT CALLBACK window_proc(HWND window_hdl, UINT msg_type, WPARAM w_param, LPA
             ++g_test_timer_calls;
 #endif
             try { enumerate_devices(); }
-            catch (const std::exception& error) { dill_logger().error("Hotplug enumeration failed: {}", error.what()); }
-            catch (...) { dill_logger().error("Hotplug enumeration failed with an unknown error"); }
+            catch (const std::exception& error) { dill_logger()->error("Hotplug enumeration failed: {}", error.what()); }
+            catch (...) { dill_logger()->error("Hotplug enumeration failed with an unknown error"); }
             return 0;
         }
         break;
@@ -357,6 +505,7 @@ double ema_now()
 // Called under g_data_mutex. Only the copy destined for the callback is smoothed.
 void queue_axis(JoystickInputData event, DeviceState& device, double now)
 {
+    if (muted(event)) return;
     if (!ema_enabled)
     {
         g_pending_inputs.push_back(event);
@@ -379,6 +528,7 @@ void queue_axis(JoystickInputData event, DeviceState& device, double now)
     event.value = static_cast<LONG>(std::lround(s.smoothed));
     if (!first && !jump && (std::abs(double(event.value) - s.output) <= p.output_delta ||
         now - s.last_output_ms < p.output_delay)) return;
+    if (!first && event.value == s.output) return;
     s.output = event.value;
     s.last_output_ms = now;
     s.pending = s.raw != s.output;
@@ -446,67 +596,56 @@ BOOL set_axis_ema_parameters(double alpha, double threshold, double interval_ms,
     return TRUE;
 }
 
+// Both backends use the same physical input IDs and normalized raw state.
+// Drop repeats before touching the EMA clock, allocating events or entering Python.
+static void report_axis(DeviceState& device, const GUID& guid, UINT8 id, LONG value)
+{
+    if (device.seen.axes[id] && device.axis[id] == value) return;
+    device.seen.axes[id] = true;
+    device.axis[id] = value;
+    if (g_event_callback)
+        queue_axis({guid, JoystickInputType::Axis, id, 0, value}, device, ema_now());
+}
+
+static void report_button(DeviceState& device, const GUID& guid, UINT8 id, DWORD raw)
+{
+    const bool pressed = (raw & 0x80) != 0;
+    if (device.seen.buttons[id] && device.button[id] == pressed) return;
+    device.seen.buttons[id] = true;
+    device.button[id] = pressed;
+    if (g_event_callback && !muted(guid, JoystickInputType::Button, id))
+        g_pending_inputs.push_back({guid, JoystickInputType::Button, id, 0, pressed ? 1L : 0L});
+}
+
+static void report_hat(DeviceState& device, const GUID& guid, UINT8 id, DWORD raw)
+{
+    // Drivers use both 0xffff and 0xffffffff for centered POVs.
+    // GEX uses eight-way hats. Quantize continuous POVs before comparison.
+    const LONG direction = raw < 36000 ? static_cast<LONG>(((raw + 2250) / 4500 % 8) * 4500) : -1;
+    if (device.seen.hats[id] && device.hat[id] == direction) return;
+    device.seen.hats[id] = true;
+    device.hat[id] = direction;
+    if (g_event_callback && !muted(guid, JoystickInputType::Hat, id))
+        g_pending_inputs.push_back({guid, JoystickInputType::Hat, id, 0, direction});
+}
+
 void emit_joystick_input_event(DIDEVICEOBJECTDATA const& data, GUID const& guid)
 {
-    JoystickInputData evt{};
-    evt.device_guid = guid;
-
-    static std::unordered_map<DWORD, int> axis_id_lookup =
+    auto& device = g_data_store.state[guid];
+    device.seen.snapshot = false; // A later polled sample must reconcile buffered changes.
+    const DWORD offset = data.dwOfs;
+    if (offset < DIJOFS_POV(0))
     {
-        {offsetof(DIJOYSTATE2, lX), 1},
-        {offsetof(DIJOYSTATE2, lY), 2},
-        {offsetof(DIJOYSTATE2, lZ), 3},
-        {offsetof(DIJOYSTATE2, lRx), 4},
-        {offsetof(DIJOYSTATE2, lRy), 5},
-        {offsetof(DIJOYSTATE2, lRz), 6},
-        {offsetof(DIJOYSTATE2, rglSlider[0]), 7},
-        {offsetof(DIJOYSTATE2, rglSlider[1]), 8}
-    };
-    static std::unordered_map<DWORD, int> hat_id_lookup = 
-    {
-        {offsetof(DIJOYSTATE2, rgdwPOV[0]), 1},
-        {offsetof(DIJOYSTATE2, rgdwPOV[1]), 2},
-        {offsetof(DIJOYSTATE2, rgdwPOV[2]), 3},
-        {offsetof(DIJOYSTATE2, rgdwPOV[3]), 4}
-    };
-
-    // Figure out the type
-    if(data.dwOfs < offsetof(DIJOYSTATE2, rgdwPOV))
-    {
-        evt.input_type = JoystickInputType::Axis;
-        evt.input_index = axis_id_lookup[data.dwOfs];
-        evt.value = data.dwData;
-        auto& device = g_data_store.state[guid];
-        device.axis[evt.input_index] = evt.value;
-        if (g_event_callback) queue_axis(evt, device, ema_now());
-        return;
+        if (offset % sizeof(LONG) == 0)
+            report_axis(device, guid, static_cast<UINT8>(offset / sizeof(LONG) + 1), static_cast<LONG>(data.dwData));
     }
-    else if(data.dwOfs < offsetof(DIJOYSTATE2, rgbButtons))
+    else if (offset < DIJOFS_BUTTON0)
     {
-        evt.input_type = JoystickInputType::Hat;
-        evt.input_index = hat_id_lookup[data.dwOfs];
-        evt.value = data.dwData;
-        g_data_store.state[guid].hat[evt.input_index] = evt.value;
+        if (offset % sizeof(DWORD) == 0)
+            report_hat(device, guid, static_cast<UINT8>((offset - DIJOFS_POV(0)) / sizeof(DWORD) + 1), data.dwData);
     }
-    else if(data.dwOfs < offsetof(DIJOYSTATE2, lVX))
-    {
-        evt.input_type = JoystickInputType::Button;
-        evt.input_index = static_cast<UINT8>(data.dwOfs - offsetof(DIJOYSTATE2, rgbButtons) + 1);
-        evt.value = (data.dwData & 0x0080) == 0 ? 0 : 1;
-        g_data_store.state[guid].button[evt.input_index] = evt.value == 0 ? false : true;
-    }
-    else
-    {
-        dill_logger().warn(
-            "{}: Unexpected type of input event occurred",
-            guid_to_string(guid)
-        );
-    }
-
-    if(g_event_callback != nullptr)
-    {
-        g_pending_inputs.push_back(evt);
-    }
+    else if (offset < offsetof(DIJOYSTATE2, lVX))
+        report_button(device, guid, static_cast<UINT8>(offset - DIJOFS_BUTTON0 + 1), data.dwData);
 }
 
 static bool report_poll_failure(GUID guid, HRESULT code, const char* operation)
@@ -516,7 +655,7 @@ static bool report_poll_failure(GUID guid, HRESULT code, const char* operation)
     g_device_errors[guid] = code;
     if (failure.code == code && failure.last_log && now - failure.last_log < 5000)
     { ++failure.suppressed; return false; }
-    dill_logger().warn("{}: {} failed: {} (suppressed {} repeats)", guid_to_string(guid), operation,
+    dill_logger()->warn("{}: {} failed: {} (suppressed {} repeats)", guid_to_string(guid), operation,
                  error_to_string(code), failure.suppressed);
     failure.code = code;
     failure.last_log = now;
@@ -526,7 +665,7 @@ static bool report_poll_failure(GUID guid, HRESULT code, const char* operation)
 
 static void report_poll_recovery(GUID guid)
 {
-    if (g_poll_failures.erase(guid)) dill_logger().info("{}: input polling recovered", guid_to_string(guid));
+    if (g_poll_failures.erase(guid)) dill_logger()->info("{}: input polling recovered", guid_to_string(guid));
     g_device_errors[guid] = S_OK;
 }
 
@@ -546,10 +685,11 @@ void process_buffered_events(LPDIRECTINPUTDEVICE8 instance, GUID const& guid)
     HRESULT result = poll_or_reacquire(instance);
     if (FAILED(result)) { report_poll_failure(guid, result, "Poll/Acquire"); return; }
     DIDEVICEOBJECTDATA device_data[g_buffer_size]{};
-    DWORD count = g_buffer_size;
-    while (count == g_buffer_size)
+    // Bound time under the shared lock even if a driver continuously refills
+    // its queue. The next poll resumes draining without starving other devices.
+    for (int batch = 0; batch < 4; ++batch)
     {
-        count = g_buffer_size;
+        DWORD count = g_buffer_size;
         result = instance->GetDeviceData(sizeof(DIDEVICEOBJECTDATA), device_data, &count, 0);
         if (FAILED(result))
         {
@@ -560,83 +700,32 @@ void process_buffered_events(LPDIRECTINPUTDEVICE8 instance, GUID const& guid)
         if (result == DI_BUFFEROVERFLOW) report_poll_failure(guid, result, "input buffer overflow");
         else report_poll_recovery(guid);
         for (DWORD index = 0; index < count; ++index) emit_joystick_input_event(device_data[index], guid);
+        if (count < g_buffer_size) break;
     }
 }
 
 static void update_device_state(const DIJOYSTATE2& state, const GUID& guid)
 {
-    // Event structure to use with the callback
-    JoystickInputData evt{};
-    evt.device_guid = guid;
+    auto& device = g_data_store.state.at(guid);
+    // Ignore velocity/acceleration/force fields. Some controllers advance the
+    // XInput packet number even when every control stays exactly the same.
+    if (device.seen.snapshot && std::memcmp(device.snapshot.data(), &state, device.snapshot.size()) == 0)
+        return;
+    std::memcpy(device.snapshot.data(), &state, device.snapshot.size());
+    device.seen.snapshot = true;
 
-    // Detect and handle axis state changes
-    for(size_t i=0; i<g_data_store.cache[guid].axis_count; ++i)
+    const auto& summary = g_data_store.cache.at(guid);
+    const LONG axes[] = {state.lX, state.lY, state.lZ, state.lRx, state.lRy, state.lRz,
+                         state.rglSlider[0], state.rglSlider[1]};
+    for (DWORD i = 0; i < summary.axis_count; ++i)
     {
-        auto axis_index = g_data_store.cache[guid].axis_map[i].axis_index;
-        if (axis_index < 1 || axis_index > 8) continue;
-        auto value = 0;
-        if     (axis_index == 1) { value = state.lX; }
-        else if(axis_index == 2) { value = state.lY; }
-        else if(axis_index == 3) { value = state.lZ; }
-        else if(axis_index == 4) { value = state.lRx; }
-        else if(axis_index == 5) { value = state.lRy; }
-        else if(axis_index == 6) { value = state.lRz; }
-        else if(axis_index == 7) { value = state.rglSlider[0]; }
-        else if(axis_index == 8) { value = state.rglSlider[1]; }
-
-        if(g_data_store.state[guid].axis[axis_index] != value)
-        {
-            evt.input_type = JoystickInputType::Axis;
-            evt.input_index = static_cast<UINT8>(axis_index);
-            evt.value = value;
-            g_data_store.state[guid].axis[axis_index] = value;
-
-            if(g_event_callback != nullptr)
-            {
-                queue_axis(evt, g_data_store.state[guid], ema_now());
-            }
-        }
+        const DWORD id = summary.axis_map[i].axis_index;
+        if (id >= 1 && id <= 8) report_axis(device, guid, static_cast<UINT8>(id), axes[id - 1]);
     }
-
-    // Detect and handle button state changes
-    for(size_t i=0; i<std::min<DWORD>(128, g_data_store.cache[guid].button_count); ++i)
-    {
-        auto is_pressed = (state.rgbButtons[i] & 0x0080) == 0 ? false : true;
-        if(g_data_store.state[guid].button[i+1] != is_pressed)
-        {
-            evt.input_type = JoystickInputType::Button;
-            evt.input_index = static_cast<UINT8>(i + 1);
-            evt.value = is_pressed;
-            g_data_store.state[guid].button[evt.input_index] = is_pressed;
-
-            if(g_event_callback != nullptr)
-            {
-                g_pending_inputs.push_back(evt);
-            }
-        }
-    }
-
-    // Detect and handle hat state changes
-    for(size_t i=0; i<std::min<DWORD>(4, g_data_store.cache[guid].hat_count); ++i)
-    {
-        LONG direction = state.rgdwPOV[i];
-        if(direction < 0 || direction > 36000)
-        {
-            direction = -1;
-        }
-        if(g_data_store.state[guid].hat[i+1] != direction)
-        {
-            evt.input_type = JoystickInputType::Hat;
-            evt.input_index = static_cast<UINT8>(i+1);
-            evt.value = direction;
-            g_data_store.state[guid].hat[evt.input_index] = evt.value;
-
-            if(g_event_callback != nullptr)
-            {
-                g_pending_inputs.push_back(evt);
-            }
-        }
-    }
+    for (DWORD i = 0; i < std::min<DWORD>(128, summary.button_count); ++i)
+        report_button(device, guid, static_cast<UINT8>(i + 1), state.rgbButtons[i]);
+    for (DWORD i = 0; i < std::min<DWORD>(4, summary.hat_count); ++i)
+        report_hat(device, guid, static_cast<UINT8>(i + 1), state.rgdwPOV[i]);
 }
 
 void poll_device(LPDIRECTINPUTDEVICE8 instance, GUID const& guid)
@@ -703,6 +792,7 @@ struct GamepadName
     GUID container_id;
     std::wstring product_name;
     std::wstring xbox_name;
+    std::wstring instance_id;
 };
 
 static DWORD gamepad_hardware_id(const wchar_t* instance_id)
@@ -765,9 +855,69 @@ static std::vector<GamepadName> read_gamepad_names()
             xbox_name = gamepad_property(devices.handle, device, DEVPKEY_Device_FriendlyName);
             if (xbox_name.empty()) xbox_name = gamepad_property(devices.handle, device, DEVPKEY_Device_DeviceDesc);
         }
-        names.push_back({hardware_id, container, std::move(product), std::move(xbox_name)});
+        names.push_back({hardware_id, container, std::move(product), std::move(xbox_name), instance_id});
     }
     return names;
+}
+
+// A slot only supplies VID/PID. Require a unique Windows container for that
+// hardware and a live, independent DirectInput interface in that container.
+static bool paired_gamepad(DWORD hardware, const std::vector<GamepadName>& names,
+                           const std::vector<std::wstring>& direct_ids)
+{
+    if (!hardware) return false;
+    GUID container{};
+    const GUID system_container{0, 0, 0, {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}};
+    for (const auto& entry : names)
+    {
+        if (entry.hardware_id != hardware) continue;
+        if (entry.container_id == GUID{} || entry.container_id == system_container) return false;
+        if (container != GUID{} && container != entry.container_id) return false;
+        container = entry.container_id;
+    }
+    if (container == GUID{}) return false;
+    for (const auto& entry : names)
+        if (entry.container_id == container)
+            for (const auto& id : direct_ids)
+                if (_wcsicmp(entry.instance_id.c_str(), id.c_str()) == 0) return true;
+    return false;
+}
+
+static bool game_controller_interface(const DeviceSummary& summary)
+{
+    // Composite keyboards also expose system, media and vendor-defined HID
+    // collections through DirectInput. None of those replaces a gamepad.
+    return summary.usage_page == 1 && (summary.usage == 4 || summary.usage == 5) &&
+        (summary.axis_count || summary.button_count || summary.hat_count) &&
+        summary.axis_count <= 8 && summary.button_count <= 128 && summary.hat_count <= 4;
+}
+
+static void refresh_slot_defaults(const std::vector<GamepadName>& names)
+{
+    std::vector<std::wstring> direct_ids;
+    for (const auto& entry : g_data_store.device_map)
+    {
+        if (!entry.second || g_default_mutes.count(entry.first) ||
+            !game_controller_interface(g_data_store.cache.at(entry.first))) continue;
+        DIPROPGUIDANDPATH path{};
+        path.diph = {sizeof(path), sizeof(path.diph), 0, DIPH_DEVICE};
+        if (FAILED(entry.second->GetProperty(DIPROP_GUIDANDPATH, &path.diph))) continue;
+        std::wstring id(path.wszPath);
+        auto end = id.rfind(L"#{");
+        if (id.compare(0, 4, L"\\\\?\\") || end == std::wstring::npos) continue;
+        id = id.substr(4, end - 4);
+        std::replace(id.begin(), id.end(), L'#', L'\\');
+        direct_ids.push_back(std::move(id));
+    }
+    for (const auto& slot : g_slot_hardware)
+    {
+        if (paired_gamepad(slot.second, names, direct_ids))
+        {
+            g_default_mutes[slot.first] = 2;
+            if (!g_mutes.count(slot.first)) g_data_store.state.at(slot.first).ema = {};
+        }
+        else g_default_mutes.erase(slot.first);
+    }
 }
 
 static std::vector<std::wstring> find_gamepad_names(DWORD hardware_id, const std::vector<GamepadName>& names)
@@ -846,7 +996,7 @@ static void connect_xinput_device(DWORD slot, const GUID& guid, const std::strin
     g_data_store.active_guids.push_back(guid);
     ++g_inventory_generation;
     g_pending_devices.emplace_back(summary, DeviceActionType::Connected);
-    dill_logger().info("XInput slot {} connected: {}", slot, guid_to_string(guid));
+    dill_logger()->info("XInput slot {} connected: {}", slot, guid_to_string(guid));
 }
 
 static void poll_xinput_devices(bool publish_input)
@@ -868,7 +1018,7 @@ static void poll_xinput_devices(bool publish_input)
         {
             release_device_locked(guid, true);
             g_next_xinput_scan = 0;
-            dill_logger().info("XInput slot {} disconnected: {}", slot, guid_to_string(guid));
+            dill_logger()->info("XInput slot {} disconnected: {}", slot, guid_to_string(guid));
         }
         if (result != ERROR_SUCCESS) continue;
         if (!connected)
@@ -890,6 +1040,8 @@ static void poll_xinput_devices(bool publish_input)
                 }
             }
             connect_xinput_device(slot, guid, xinput_display_name(slot, hardware_id, names));
+            g_slot_hardware[guid] = hardware_id;
+            if (hardware_id) refresh_slot_defaults(names);
         }
         if (publish_input) update_device_state(xinput_joystick_state(state.Gamepad), guid);
     }
@@ -939,8 +1091,8 @@ DWORD WINAPI joystick_update_thread(LPVOID)
             while (WaitForSingleObject(g_stop_event, 4) == WAIT_TIMEOUT)
                 poll_devices_once();
         }
-        catch (const std::exception& error) { dill_logger().error("Polling thread failed: {}", error.what()); request_stop(); }
-        catch (...) { dill_logger().error("Polling thread failed with an unknown error"); request_stop(); }
+        catch (const std::exception& error) { dill_logger()->error("Polling thread failed: {}", error.what()); request_stop(); }
+        catch (...) { dill_logger()->error("Polling thread failed with an unknown error"); request_stop(); }
     }
     else request_stop();
     if (SUCCEEDED(com_result)) CoUninitialize();
@@ -972,7 +1124,7 @@ DWORD WINAPI message_handler_thread(LPVOID)
             }
         }
     }
-    catch (const std::exception& error) { dill_logger().error("Native startup failed: {}", error.what()); startup = E_FAIL; }
+    catch (const std::exception& error) { dill_logger()->error("Native startup failed: {}", error.what()); startup = E_FAIL; }
     catch (...) { startup = E_FAIL; }
     g_startup_error = startup;
     SetEvent(g_ready_event);
@@ -984,7 +1136,7 @@ DWORD WINAPI message_handler_thread(LPVOID)
             int result = GetMessage(&message, nullptr, 0, 0);
             if (result <= 0)
             {
-                if (result == -1) dill_logger().error("GetMessage failed: {}", GetLastError());
+                if (result == -1) dill_logger()->error("GetMessage failed: {}", GetLastError());
                 request_stop();
                 break;
             }
@@ -1034,7 +1186,7 @@ BOOL CALLBACK set_axis_range(LPCDIDEVICEOBJECTINSTANCE lpddoi, LPVOID pvRef)
         auto result = device->SetProperty(DIPROP_RANGE, &range.diph);
         if(FAILED(result))
         {
-            dill_logger().error(
+            dill_logger()->error(
                 "Error while setting axis range, {}",
                 error_to_string(result)
             );
@@ -1094,6 +1246,8 @@ static void release_device_locked(GUID guid, bool notify)
     g_data_store.is_ready.erase(guid);
     g_data_store.is_buffered.erase(guid);
     g_data_store.state.erase(guid);
+    g_default_mutes.erase(guid);
+    g_slot_hardware.erase(guid);
     g_poll_failures.erase(guid);
     g_device_capabilities.erase(guid);
 }
@@ -1131,7 +1285,7 @@ void initialize_device(GUID guid, std::string name, WORD usage_page, WORD usage)
     LPDIRECTINPUTDEVICE8 device = nullptr;
     auto fail = [&](HRESULT code, const char* operation) {
         g_device_errors[guid] = code;
-        dill_logger().error("{}: device initialization failed at {}: {}", guid_to_string(guid), operation, error_to_string(code));
+        dill_logger()->error("{}: device initialization failed at {}: {}", guid_to_string(guid), operation, error_to_string(code));
         if (device) { device->Unacquire(); device->Release(); device = nullptr; }
     };
     HRESULT result = g_direct_input->CreateDevice(guid, &device, nullptr);
@@ -1140,12 +1294,7 @@ void initialize_device(GUID guid, std::string name, WORD usage_page, WORD usage)
     deviceInfo.dwSize = sizeof(deviceInfo);
     result = device->GetDeviceInfo(&deviceInfo);
     if (SUCCEEDED(result)) { usage_page = deviceInfo.wUsagePage; usage = deviceInfo.wUsage; }
-    else dill_logger().warn("{}: GetDeviceInfo failed; using enumeration metadata: {}", guid_to_string(guid), error_to_string(result));
-    if (is_xinput_duplicate(device, guid, name, usage_page, usage, deviceInfo.dwDevType))
-    {
-        device->Release();
-        return;
-    }
+    else dill_logger()->warn("{}: GetDeviceInfo failed; using enumeration metadata: {}", guid_to_string(guid), error_to_string(result));
     result = device->SetCooperativeLevel(nullptr, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND);
     if (FAILED(result)) { fail(result, "SetCooperativeLevel"); return; }
     result = device->SetDataFormat(&c_dfDIJoystick2);
@@ -1159,10 +1308,6 @@ void initialize_device(GUID guid, std::string name, WORD usage_page, WORD usage)
     if (FAILED(result)) { fail(result, "GetObjectInfo formatted axes"); return; }
     std::sort(axes.begin(), axes.end());
     device->EnumObjects(set_axis_range, device, DIDFT_AXIS);
-    DIPROPDWORD buffer{};
-    buffer.diph = {sizeof(buffer), sizeof(buffer.diph), 0, DIPH_DEVICE};
-    buffer.dwData = g_buffer_size;
-    device->SetProperty(DIPROP_BUFFERSIZE, &buffer.diph);
     HRESULT acquire_result = device->Acquire(); // temporary focus/input loss can recover in Poll
     DeviceSummary summary{};
     summary.device_guid = guid;
@@ -1177,6 +1322,8 @@ void initialize_device(GUID guid, std::string name, WORD usage_page, WORD usage)
     summary.usage = usage;
     for (size_t index = 0; index < axes.size(); ++index)
         summary.axis_map[index] = {static_cast<DWORD>(index + 1), static_cast<DWORD>(axes[index])};
+    if (is_xinput_duplicate(device, guid, name, usage_page, usage, deviceInfo.dwDevType))
+        g_default_mutes[guid] = 1;
     g_data_store.device_map[guid] = device;
     g_data_store.cache[guid] = summary;
     g_device_capabilities[guid] = capabilities;
@@ -1187,7 +1334,7 @@ void initialize_device(GUID guid, std::string name, WORD usage_page, WORD usage)
     g_device_errors[guid] = FAILED(acquire_result) ? acquire_result : S_OK;
     ++g_inventory_generation;
     g_pending_devices.emplace_back(summary, DeviceActionType::Connected);
-    dill_logger().info("Device ready: {} {} axes={} buttons={} hats={}", name, guid_to_string(guid), axes.size(), summary.button_count, summary.hat_count);
+    dill_logger()->info("Device ready: {} {} axes={} buttons={} hats={}", name, guid_to_string(guid), axes.size(), summary.button_count, summary.hat_count);
     if (FAILED(acquire_result)) report_poll_failure(guid, acquire_result, "initial Acquire");
 }
 
@@ -1249,6 +1396,7 @@ static HRESULT enumerate_devices_locked()
     for (const auto& guid : removed) release_device_locked(guid, true);
     g_next_xinput_scan = 0;
     if (first_enumeration) poll_xinput_devices(false);
+    else if (!g_slot_hardware.empty()) refresh_slot_defaults(read_gamepad_names());
     g_initialization_done = true;
     return S_OK;
 }
@@ -1260,7 +1408,7 @@ void enumerate_devices()
         std::lock_guard<std::recursive_mutex> guard(g_data_mutex);
         result = enumerate_devices_locked();
     }
-    if (FAILED(result)) { api_error(result, "DirectInput enumeration"); dill_logger().error("{}", g_last_error_text); }
+    if (FAILED(result)) { api_error(result, "DirectInput enumeration"); dill_logger()->error("{}", g_last_error_text); }
     else api_success();
     dispatch_device_events();
 }
@@ -1280,6 +1428,9 @@ static void release_all_devices()
         if (item.second) { item.second->Unacquire(); item.second->Release(); }
     if (!g_data_store.active_guids.empty()) ++g_inventory_generation;
     g_data_store = DeviceDataStore{};
+    g_mutes.clear();
+    g_default_mutes.clear();
+    g_slot_hardware.clear();
     ema_enabled = false;
     ema_draining = false;
     ema_params = {};
@@ -1313,6 +1464,41 @@ static void stop_and_join_threads()
     g_running = false;
 }
 
+// Caller serializes lifecycle changes. Release the pool only after all device
+// workers have stopped. Its destructor drains queued messages and joins the sink.
+static void detach_log_callback()
+{
+    std::atomic_store(&g_host_logger, std::shared_ptr<spd::logger>{});
+    g_log_pool.reset();
+    if (g_log_sink) g_log_sink->detach();
+    g_log_sink.reset();
+}
+
+BOOL set_log_callback(DiagnosticCallback cb)
+{
+    if (g_native_worker) return api_error(HRESULT_FROM_WIN32(ERROR_BUSY), "set_log_callback from worker");
+    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mutex);
+    if (g_message_thread || g_joystick_thread)
+        return api_error(HRESULT_FROM_WIN32(ERROR_BUSY), "set_log_callback while running");
+    detach_log_callback();
+    if (cb)
+    {
+        try
+        {
+            auto pool = std::make_shared<spd::details::thread_pool>(1024, 1);
+            auto sink = std::make_shared<DiagnosticSink>(cb);
+            std::shared_ptr<spd::logger> logger = std::make_shared<spd::async_logger>(
+                "dill", sink, pool, spd::async_overflow_policy::overrun_oldest);
+            g_log_pool = std::move(pool);
+            g_log_sink = std::move(sink);
+            std::atomic_store(&g_host_logger, std::move(logger));
+        }
+        catch (...) { return api_error(E_FAIL, "set_log_callback"); }
+    }
+    api_success();
+    return TRUE;
+}
+
 BOOL init()
 {
     if (g_native_worker) return api_error(HRESULT_FROM_WIN32(ERROR_BUSY), "init from a native callback");
@@ -1320,7 +1506,7 @@ BOOL init()
     if (g_running && WaitForSingleObject(g_stop_event, 0) == WAIT_TIMEOUT)
     { api_success(); return TRUE; }
     if (g_message_thread || g_joystick_thread) stop_and_join_threads();
-    dill_logger().info("Initializing DILL v1.7.0.0 (managed lifecycle, API 2)");
+    dill_logger()->info("Initializing DILL (managed lifecycle, API 2)");
     g_stop_event = CreateEvent(nullptr, TRUE, FALSE, nullptr);
     g_ready_event = CreateEvent(nullptr, TRUE, FALSE, nullptr);
     g_startup_error = S_OK;
@@ -1355,7 +1541,9 @@ BOOL init()
     }
     if (FAILED(result))
     {
+        dill_logger()->error("DILL initialization failed: {}", error_to_string(result));
         stop_and_join_threads();
+        detach_log_callback();
         return api_error(result, "DILL initialization");
     }
     api_success();
@@ -1371,8 +1559,10 @@ BOOL shutdown()
         return api_error(HRESULT_FROM_WIN32(ERROR_BUSY), "shutdown requested from a native callback; call again from the owner thread");
     }
     std::lock_guard<std::mutex> lifecycle(g_lifecycle_mutex);
+    const bool had_workers = g_message_thread || g_joystick_thread;
     stop_and_join_threads();
-    dill_logger().flush();
+    if (g_log_pool) detach_log_callback();
+    else if (had_workers) dill_logger()->flush();
     api_success();
     return TRUE;
 }
@@ -1421,15 +1611,19 @@ LONG get_device_error(GUID guid)
 
 void set_input_event_callback(JoystickInputEventCallback cb)
 {
-    dill_logger().info("Setting event callback");
+    dill_logger()->info("Setting event callback");
     std::lock_guard<std::recursive_mutex> guard(g_data_mutex);
-    if (cb != g_event_callback.load()) reset_axis_ema();
+    if (cb != g_event_callback.load())
+    {
+        reset_axis_ema();
+        for (auto& entry : g_data_store.state) entry.second.seen = {};
+    }
     g_event_callback = cb;
 }
 
 void set_device_change_callback(DeviceChangeCallback cb)
 {
-    dill_logger().info("Setting device change callback");
+    dill_logger()->info("Setting device change callback");
     g_device_change_callback = cb;
 }
 
@@ -1482,7 +1676,7 @@ LONG get_axis(GUID guid, DWORD index)
     std::lock_guard<std::recursive_mutex> guard(g_data_mutex);
     if(index < 1 || index > 8)
     {
-        dill_logger().error(
+        dill_logger()->error(
             "{}: Requested invalid axis index {}",
             guid_to_string(guid),
             index
@@ -1491,6 +1685,7 @@ LONG get_axis(GUID guid, DWORD index)
     }
 
     auto state = g_data_store.state.find(guid);
+    if (muted(guid, JoystickInputType::Axis, index)) return 0;
     return state == g_data_store.state.end() ? 0 : state->second.axis[index];
 }
 
@@ -1499,7 +1694,7 @@ bool get_button(GUID guid, DWORD index)
     std::lock_guard<std::recursive_mutex> guard(g_data_mutex);
     if(index < 1 || index > 128)
     {
-        dill_logger().error(
+        dill_logger()->error(
             "{}: Requested invalid button index {}",
             guid_to_string(guid),
             index
@@ -1508,6 +1703,7 @@ bool get_button(GUID guid, DWORD index)
     }
 
     auto state = g_data_store.state.find(guid);
+    if (muted(guid, JoystickInputType::Button, index)) return false;
     return state == g_data_store.state.end() ? false : state->second.button[index];
 }
 
@@ -1516,7 +1712,7 @@ LONG get_hat(GUID guid, DWORD index)
     std::lock_guard<std::recursive_mutex> guard(g_data_mutex);
     if(index < 1 || index > 4)
     {
-        dill_logger().error(
+        dill_logger()->error(
             "{}: Requested invalid hat index {}",
             guid_to_string(guid),
             index
@@ -1525,6 +1721,7 @@ LONG get_hat(GUID guid, DWORD index)
     }
 
     auto state = g_data_store.state.find(guid);
+    if (muted(guid, JoystickInputType::Hat, index)) return -1;
     return state == g_data_store.state.end() ? -1 : state->second.hat[index];
 }
 
@@ -1557,7 +1754,7 @@ DWORD get_vendor_id(LPDIRECTINPUTDEVICE8 device, GUID guid)
 
     if(FAILED(result))
     {
-        dill_logger().critical(
+        dill_logger()->critical(
             "{} Failed retrieving joystick vendor id data, {}",
             guid_to_string(guid),
             error_to_string(result)
@@ -1585,7 +1782,7 @@ DWORD get_product_id(LPDIRECTINPUTDEVICE8 device, GUID guid)
 
     if(FAILED(result))
     {
-        dill_logger().critical(
+        dill_logger()->critical(
             "{} Failed retrieving joystick product id data, {}",
             guid_to_string(guid),
             error_to_string(result)
@@ -1613,7 +1810,7 @@ DWORD get_joystick_id(LPDIRECTINPUTDEVICE8 device, GUID guid)
 
     if(FAILED(result))
     {
-        dill_logger().critical(
+        dill_logger()->critical(
             "{} Failed retrieving joystick id data, {}",
             guid_to_string(guid),
             error_to_string(result)

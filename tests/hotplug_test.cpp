@@ -21,6 +21,14 @@ static void check_callback_can_read_store()
     reader.join();
 }
 
+static std::vector<std::pair<DWORD, std::string>> diagnostics;
+static void on_log(DWORD level, const char* text, size_t length)
+{
+    require(is_worker_thread());
+    get_device_count(); // Logging may originate under the device lock.
+    diagnostics.emplace_back(level, std::string(text, length));
+}
+
 static int input_callbacks = 0;
 static int device_callbacks = 0;
 static void on_input(JoystickInputData event)
@@ -54,6 +62,13 @@ static DWORD WINAPI read_fake_pad_capabilities(DWORD slot, DWORD flags, XINPUT_C
 
 static void check_xinput_names()
 {
+    DeviceSummary composite{};
+    composite.usage_page = 1;
+    composite.usage = 128;
+    composite.button_count = 3;
+    require(!game_controller_interface(composite));
+    composite.usage = 4;
+    require(game_controller_interface(composite));
     const auto compatibility = gamepad_hardware_id(L"HID\\VID_045E&PID_02FF&IG_00\\instance");
     const auto usb = gamepad_hardware_id(L"USB\\VID_045E&PID_02D1\\instance");
     const auto bluetooth = gamepad_hardware_id(L"HID\\{GUID}_VID&0002045E_PID&0B13\\instance");
@@ -67,6 +82,12 @@ static void check_xinput_names()
         {compatibility, xbox_container, {}, {}},
         {bluetooth, {}, L"Xbox Wireless Controller", {}},
     };
+    names[1].instance_id = L"HID\\Controller";
+    require(paired_gamepad(usb, names, {L"hid\\controller"}));
+    require(!paired_gamepad(usb, names, {L"hid\\other"}));
+    names.push_back({usb, GUID{4}, {}, {}});
+    require(!paired_gamepad(usb, names, {L"hid\\controller"}));
+    names.pop_back();
     require(xinput_display_name(0, compatibility, names) == "Xbox One Controller (XInput 1)");
     require(xinput_display_name(1, bluetooth, names) == "Xbox Wireless Controller (XInput 2)");
     names.push_back({bluetooth, {}, L"Other Controller", {}});
@@ -103,9 +124,40 @@ static void check_xinput()
     require(get_button(first, 1) && get_button(first, 10) && get_hat(first, 1) == 4500);
     require(get_button(second, 2) && !get_button(second, 1));
     auto input_events = g_pending_inputs.size();
-    require(input_events == 12);
-    poll_xinput_devices(true);
+    require(input_events == 34); // Both pads, including initially neutral controls.
+    for (int i = 0; i < 10000; ++i)
+    {
+        ++fake_pads[0].dwPacketNumber;
+        poll_xinput_devices(true);
+    }
     require(g_pending_inputs.size() == input_events && g_pending_devices.size() == 2);
+
+    g_default_mutes[first] = 1;
+    require(get_default_mute(first) == 1 && !get_button(first, 1) && get_hat(first, 1) == -1);
+    const InputMute allow{first, 0, 1};
+    require(set_input_mutes(&allow, 1) && get_button(first, 1));
+    require(set_input_mutes(nullptr, 0) && !get_button(first, 1));
+    g_default_mutes.clear();
+    const InputMute rules[] = {{first, 1, 1}, {first, 2, 1}, {second, 0, 0}};
+    require(set_input_mutes(rules, 3));
+    require(is_input_muted(first, 1, 1) && !is_input_muted(first, 1, 2));
+    require(is_input_muted(second, 3, 1));
+    require(get_device_count() == 2 && !get_button(second, 2));
+    require(get_axis(first, 1) == 0 && !get_button(first, 1) && get_button(first, 10));
+    const InputMute invalid{first, 2, 129};
+    require(!set_input_mutes(&invalid, 1) && !get_button(second, 2));
+    fake_pads[0].Gamepad.sThumbLX = 100;
+    fake_pads[0].Gamepad.wButtons &= ~XINPUT_GAMEPAD_A;
+    fake_pads[1].Gamepad.wButtons = XINPUT_GAMEPAD_A;
+    poll_xinput_devices(true);
+    require(g_pending_inputs.size() == input_events);
+    DIDEVICEOBJECTDATA buffered{};
+    buffered.dwOfs = offsetof(DIJOYSTATE2, rgbButtons);
+    buffered.dwData = 0x80;
+    emit_joystick_input_event(buffered, first);
+    require(g_pending_inputs.size() == input_events && !get_button(first, 1));
+    require(set_input_mutes(nullptr, 0));
+    require(get_axis(first, 1) == 100 && get_button(first, 1) && get_button(second, 1));
 
     fake_pads[0] = {};
     poll_xinput_devices(true);
@@ -143,6 +195,8 @@ static void check_axis_ema()
     require(g_pending_inputs.back().value == 150 && g_pending_inputs.back().ema_stage == 1);
     require(get_axis(guid, 1) == 200);
     const auto last = g_data_store.state[guid].ema[1].last_input_ms;
+    for (int i = 0; i < 10000; ++i) emit_joystick_input_event(data, guid);
+    require(g_data_store.state[guid].ema[1].last_input_ms == last);
     settle_axes(last + 24);
     require(g_pending_inputs.size() == 2);
     settle_axes(last + 25);
@@ -187,12 +241,71 @@ static void check_axis_ema()
     release_all_devices();
 }
 
+static void check_repeated_reports()
+{
+    const GUID guid{123};
+    auto& summary = g_data_store.cache[guid];
+    summary.axis_count = summary.button_count = summary.hat_count = 1;
+    summary.axis_map[0] = {1, 6}; // Sparse DirectInput Rz.
+    g_data_store.state[guid] = DeviceState{};
+    set_input_event_callback(on_input);
+    DIJOYSTATE2 sample{};
+    sample.rgdwPOV[0] = DWORD(-1);
+    update_device_state(sample, guid);
+    require(g_pending_inputs.size() == 3 && g_pending_inputs.front().input_index == 6);
+    auto buffered = [&](DWORD offset, DWORD value) {
+        DIDEVICEOBJECTDATA data{};
+        data.dwOfs = offset;
+        data.dwData = value;
+        emit_joystick_input_event(data, guid);
+    };
+    for (int i = 0; i < 10000; ++i)
+    {
+        buffered(DIJOFS_RZ, 0);
+        buffered(DIJOFS_BUTTON0, i & 1);
+        buffered(DIJOFS_POV(0), i & 1 ? 0xffff : DWORD(-1));
+        update_device_state(sample, guid);
+    }
+    require(g_pending_inputs.size() == 3);
+    for (int i = 0; i < 10000; ++i)
+    {
+        buffered(DIJOFS_RZ, 123);
+        buffered(DIJOFS_BUTTON0, i & 1 ? 0x80 : 0xff);
+        buffered(DIJOFS_POV(0), i & 1 ? 8999 : 9000);
+    }
+    require(g_pending_inputs.size() == 6 && get_hat(guid, 1) == 9000);
+    buffered(DIJOFS_BUTTON0, 0);
+    buffered(DIJOFS_BUTTON0, 128);
+    buffered(DIJOFS_POV(0), 18000);
+    buffered(DIJOFS_POV(0), 9000);
+    require(g_pending_inputs.size() == 10);
+    update_device_state(sample, guid);
+    require(g_pending_inputs.size() == 13);
+    for (int i = 0; i < 10000; ++i) update_device_state(sample, guid);
+    require(g_pending_inputs.size() == 13);
+    g_pending_inputs.clear();
+    set_input_event_callback(nullptr);
+    set_input_event_callback(on_input);
+    update_device_state(sample, guid);
+    require(g_pending_inputs.size() == 3);
+    g_pending_inputs.clear();
+    set_input_event_callback(nullptr);
+    release_all_devices();
+}
+
 int main()
 {
-    dill_logger().set_level(spd::level::off);
+    dill_logger()->set_level(spd::level::off);
     check_xinput_names();
     check_xinput();
     check_axis_ema();
+    check_repeated_reports();
+    DeviceState::CallbackRate rate{}, report{};
+    for (int i = 0; i < 500; ++i)
+        require(!track_callback(rate, JoystickInputType::Button, 1000 + i * 10, report));
+    require(track_callback(rate, JoystickInputType::Axis, 6000, report));
+    require(report.buttons == 500 && !report.axes && !report.hats);
+    require(!track_callback(rate, JoystickInputType::Hat, 7000, report));
     GUID key{0x12345678, 2, 3, {4, 5, 6, 7, 8, 9, 10, 11}};
     g_initialization_done = true;
     auto replace_store = [&] {
@@ -317,8 +430,12 @@ int main()
     // Real Win32 worker/window lifecycle with a fake enumeration backend: no
     // driver initialization, device acquisition, installation or mutation.
     g_test_enumerate = []() -> HRESULT { return E_FAIL; };
+    require(set_log_callback(on_log));
     require(!init());
     require(get_last_error_code() == E_FAIL);
+    require(!diagnostics.empty() && diagnostics.back().first == 4);
+    require(diagnostics.back().second.find("initialization failed") != std::string::npos);
+    require(!g_log_pool);
     require(!g_message_thread && !g_joystick_thread && !g_stop_event && !g_ready_event);
     static std::atomic<int> enumeration_calls{0};
     g_test_enumerate = []() -> HRESULT { ++enumeration_calls; g_initialization_done = true; return S_OK; };
@@ -329,6 +446,8 @@ int main()
     g_test_poll_startup = S_OK;
     for (int cycle = 0; cycle < 5; ++cycle)
     {
+        diagnostics.clear();
+        require(set_log_callback(on_log));
         int before = enumeration_calls.load();
         require(init());
         require(is_initialized());
@@ -349,7 +468,14 @@ int main()
             require(g_test_notifications == 20 && g_test_timer_calls == 1);
             require(enumeration_calls == before + 2);
         }
+        require(!set_log_callback(nullptr));
+        dill_logger()->warn("high input callback rate: axes={} buttons={} hats={}", 2, 3, 4);
+        get_button(key, 129);
         require(shutdown());
+        require(!g_log_pool && diagnostics.size() == 3);
+        require(diagnostics[0].first == 2 && diagnostics[1].first == 3 && diagnostics[2].first == 4);
+        require(diagnostics[1].second == "high input callback rate: axes=2 buttons=3 hats=4");
+        require(diagnostics[2].second.find("invalid button index 129") != std::string::npos);
         require(!is_initialized());
         require(shutdown());
         require(!g_message_thread && !g_joystick_thread && !g_stop_event && !g_ready_event && !g_message_window);

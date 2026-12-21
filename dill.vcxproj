@@ -78,6 +78,10 @@
     <Link>
       <AdditionalDependencies>dinput8.lib;dxguid.lib;ole32.lib;setupapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
+    <PostBuildEvent>
+      <Command>if not exist "C:\JoystickGremlin-develop" mkdir "C:\JoystickGremlin-develop"
+copy /Y "$(TargetPath)" "C:\JoystickGremlin-develop\dill.dll"</Command>
+    </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
     <ClCompile>

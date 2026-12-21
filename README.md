@@ -17,6 +17,49 @@ on separate lines for use in tooltips. The GUID is derived from the Windows
 slot, so profile bindings follow the slot if Windows
 reassigns controllers.
 
+## Diagnostic forwarding (1.8.2.0, API 2)
+
+Call `set_log_callback(callback)` before `init()` to send native log records
+to the host. The callback receives a DWORD level (0 trace, 1 debug, 2 info,
+3 warning, 4 error, 5 critical), a text pointer and a byte count. Copy the
+payload during the call. A dedicated worker services a bounded queue of
+1,024 records. When full, the oldest record is replaced to keep input polling
+responsive. Do not change lifecycle or callback registration on this worker.
+Keep the callback alive until successful shutdown or startup rollback, which
+drains and unregisters it. Register again before restarting.
+
+GEX forwards messages to `system.log` with a `DILL:` prefix. Standalone
+clients without a callback retain `%USERPROFILE%\Joystick Gremlin Ex\dill_debug.txt`.
+
+## Change filtering (1.8.1.0, API 2)
+
+Polled DirectInput, buffered DirectInput and XInput share one change filter.
+Each control reports its initial sample, including neutral, then only changes.
+Buttons use the pressed bit and hats use the nearest eight-way direction or
+center. Fast press/release pairs are preserved. Repeated axis samples do not
+restart the EMA settling timer. The filter remains active with EMA disabled.
+
+If a device averages at least 100 callbacks per second over a five-second
+window, DILL logs its name, GUID and axis/button/hat totals. Further warnings for
+that device are suppressed for a minute. These counts measure data sent
+toward the client, so a moving stick can also trigger a warning.
+
+## Input muting (1.8.0.0, API 2)
+
+DILL enumerates both interfaces. `get_default_mute(guid)` returns 1 for the
+DirectInput gamepad copies previously skipped, 2 for XInput slots paired with
+a separate DirectInput joystick/gamepad in a unique Windows device container,
+or 0 for active devices. Ambiguous slot matches do not suppress XInput.
+
+`set_input_mutes(rules, count)` atomically replaces all overrides. Each InputMute
+holds a GUID and two DWORDs. Type 0 with index 0 mutes a device, index 1
+explicitly unmutes it. Otherwise use type 1 (axis), 2 (button), or 3 (hat)
+with a one-based physical index. Individual rules replace automatic muting for
+that GUID. Omitted devices revert to automatic. Rules survive hotplug until
+shutdown. XInput settings follow the Windows slot. Muted inputs have neutral
+reads and no callbacks. Polling continues to drain buffered reports.
+`is_input_muted(guid, type, index)` checks the effective filter.
+
 ## Optional axis EMA (1.7.0.0, API 2)
 
 Call `set_axis_ema_enabled(TRUE)` to filter buffered and polled DirectInput and XInput axis callbacks. Raw callbacks remain the default for clients that do not opt in. Buttons, hats and `get_axis` reads are unchanged. Each device and axis has independent state. Disconnecting a device removes its state.

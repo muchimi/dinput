@@ -19,7 +19,11 @@ if ($LASTEXITCODE) { throw 'DILL build failed' }
 & $ctest --test-dir $buildFolder -C Release --output-on-failure
 if ($LASTEXITCODE) { throw 'DILL native regression failed' }
 $artifacts = Join-Path $PSScriptRoot 'artifacts'
+$joystickGremlin = 'C:\JoystickGremlin-develop'
 New-Item -ItemType Directory -Path $artifacts -Force | Out-Null
+New-Item -ItemType Directory -Path $joystickGremlin -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $buildFolder 'Release\dill.dll') -Destination $artifacts -Force
+Copy-Item -LiteralPath (Join-Path $buildFolder 'Release\dill.dll') -Destination $joystickGremlin -Force
 Copy-Item -LiteralPath (Join-Path $buildFolder 'Release\dill.pdb') -Destination $artifacts -Force
 Write-Output "Validated DLL and symbols: $artifacts"
+Write-Output "Copied DLL to: $joystickGremlin"

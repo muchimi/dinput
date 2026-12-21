@@ -98,6 +98,14 @@ struct JoystickInputData
 };
 static_assert(sizeof(JoystickInputData) == 24 && offsetof(JoystickInputData, value) == 20, "DILL input ABI");
 
+struct InputMute
+{
+    GUID device_guid;
+    DWORD type;  // 0 = whole device, otherwise JoystickInputType
+    DWORD index; // type 0: 0 mute, 1 unmute. Otherwise one-based physical ID
+};
+static_assert(sizeof(InputMute) == 24, "DILL mute ABI");
+
 /**
  * \brief Stores axis information.
  *
@@ -146,6 +154,21 @@ struct DeviceState
 {
     DeviceState();
 
+    struct SeenInputs
+    {
+        bool snapshot = false;
+        std::array<bool, 9> axes{};
+        std::array<bool, 129> buttons{};
+        std::array<bool, 5> hats{};
+    } seen;
+    std::array<BYTE, offsetof(DIJOYSTATE2, lVX)> snapshot{};
+
+    struct CallbackRate
+    {
+        ULONGLONG start = 0, next_log = 0;
+        DWORD axes = 0, buttons = 0, hats = 0;
+    } rate;
+
     std::vector<LONG>                   axis;
     std::array<AxisEmaState, 9>         ema{};
     std::vector<bool>                   button;
@@ -174,6 +197,8 @@ struct DeviceDataStore
 
 //! Callback for joystick value change events
 typedef void (*JoystickInputEventCallback)(JoystickInputData);
+//! Level 0..5 = trace/debug/info/warning/error/critical. Text is valid only during the call.
+typedef void (*DiagnosticCallback)(DWORD level, const char* text, size_t length);
 //! Callback for device change events
 typedef void (*DeviceChangeCallback)(DeviceSummary, DeviceActionType);
 
@@ -361,12 +386,20 @@ extern "C"
     __declspec(dllexport)
     void set_input_event_callback(JoystickInputEventCallback cb);
 
+    // Install before init. Successful shutdown and failed init drain and detach it.
+    __declspec(dllexport) BOOL set_log_callback(DiagnosticCallback cb);
+
     // Optional API 2 extension. Disabled until requested by the client.
     __declspec(dllexport) BOOL set_axis_ema_enabled(BOOL enabled);
     __declspec(dllexport) BOOL set_axis_ema_parameters(double alpha, double threshold,
         double interval_ms, double settle_ms, double tolerance, double jump_ratio,
         double output_delay_ms, double output_delta);
     __declspec(dllexport) void reset_axis_ema();
+    // 0 active, 1 legacy hidden DirectInput gamepad, 2 paired XInput slot.
+    __declspec(dllexport) DWORD get_default_mute(GUID guid);
+    __declspec(dllexport) BOOL is_input_muted(GUID guid, DWORD type, DWORD index);
+    // Atomically replace all mutes, including rules for unplugged devices.
+    __declspec(dllexport) BOOL set_input_mutes(const InputMute* rules, size_t count);
 
     /**
      * \brief Sets the callback for device change events.
